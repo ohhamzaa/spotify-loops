@@ -1,0 +1,5 @@
+dashboard/target/
+dashboard/bin/
+mcp/bin/
+mcp/obj/
+mcp/dist/
