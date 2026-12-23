@@ -114,6 +114,8 @@ fn style_title_bar() -> bool {
 struct Remote {
     engine_ok: bool,
     connected: bool,
+    /// Bridge install state from the engine: { status, restart_needed, error }.
+    patch: Value,
     player: Value,
     run: Value,
     fetched: Option<Instant>,
@@ -587,6 +589,17 @@ fn cols(l: f32, r: f32, has_starts: bool) -> Cols {
     Cols { idx: l + 12.0, art: l + 32.0, title, starts_r, plays_r, title_end: end(starts_r, plays_r), time_l, time_r: r }
 }
 
+/// Why Spotify isn't connected, in plain words.
+fn not_connected_reason(r: &Remote) -> &'static str {
+    match r.patch["status"].as_str() {
+        Some("no_spotify") => "Install Spotify from spotify.com",
+        Some("store_app") => "Microsoft Store Spotify isn't supported",
+        _ if r.patch["restart_needed"] == true => "Restart Spotify to connect",
+        Some("needed") => "Setting up Spotify…",
+        _ => "Waiting for Spotify",
+    }
+}
+
 fn songs(n: usize) -> String { if n == 1 { "1 song".into() } else { format!("{n} songs") } }
 
 impl App {
@@ -607,6 +620,7 @@ impl App {
                             m.engine_ok = true;
                             m.connected = v["connected"] == true;
                             m.player = v["player"].clone();
+                            m.patch = v["patch"].clone();
                             m.run = v["run"].clone();
                             m.fetched = Some(Instant::now());
                         }
@@ -685,6 +699,7 @@ impl App {
         let t = ui.input(|i| i.time);
         let mut new_loop = false;
         let mut open_settings = false;
+        let mut restart_spotify = false;
         let compact = rect.width() < 140.0;
         ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 10.0))), |ui| {
             // header
@@ -757,7 +772,7 @@ impl App {
             ui.painter().hline(foot.x_range(), foot.top(), Stroke::new(1.0, white_a(12)));
             let (dot, label) = match (r.engine_ok, r.connected) {
                 (false, _) => (DANGER, "Engine offline"),
-                (true, false) => (Color32::from_rgb(230, 170, 50), "Waiting for Spotify"),
+                (true, false) => (Color32::from_rgb(230, 170, 50), not_connected_reason(r)),
                 (true, true) => (acc, "Connected to Spotify"),
             };
             let gr = if compact {
@@ -766,13 +781,22 @@ impl App {
                 Rect::from_center_size(pos2(foot.right() - 22.0, foot.center().y), vec2(32.0, 32.0))
             } else {
                 ui.painter().circle_filled(pos2(foot.left() + 14.0, foot.center().y), 4.0, dot);
-                text(ui.painter(), pos2(foot.left() + 26.0, foot.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.5), MUTED, foot.width() - 70.0);
+                let restart = r.engine_ok && !r.connected && r.patch["restart_needed"] == true;
+                let lr = text(ui.painter(), pos2(foot.left() + 26.0, foot.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.5), if restart { Color32::WHITE } else { MUTED }, foot.width() - 70.0);
+                if restart {
+                    let resp = ui.interact(lr.expand(4.0), egui::Id::unique("restart_spotify"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Restart Spotify now to finish setup (your music stops for a few seconds)");
+                    if resp.hovered() { ui.painter().hline(lr.x_range(), lr.bottom() + 1.0, Stroke::new(1.0, Color32::WHITE)); }
+                    if resp.clicked() { restart_spotify = true; }
+                }
                 Rect::from_center_size(pos2(foot.right() - 18.0, foot.center().y), vec2(32.0, 32.0))
             };
             if icon_at(ui, gr, egui::Id::unique("gear"), Icon::Gear, MUTED, "Settings", true).clicked() { open_settings = true; }
         });
         if new_loop { self.new_loop(); }
         if open_settings { self.settings_open = true; }
+        if restart_spotify { self.post("/patch", json!({ "action": "apply" })); }
     }
 
     // ───────────── main editor ─────────────
@@ -1434,9 +1458,19 @@ impl App {
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { s.accent = c; }
                 }
             });
+            let was_on = s.spotify_bridge;
+            let sub = if r.connected { "Connected".to_string() } else if !s.spotify_bridge { "Off: loops can't control Spotify".to_string() } else { not_connected_reason(r).to_string() };
+            setting_row(ui, "Connect to Spotify", &sub, false, |ui| { toggle(ui, &mut s.spotify_bridge, acc); });
+            let now_on = s.spotify_bridge;
+            if was_on != now_on {
+                // Turning it off takes the script back out of Spotify (Spotify restarts once).
+                self.post("/patch", json!({ "action": if now_on { "apply" } else { "remove" } }));
+            }
+            if let Some(e) = r.patch["error"].as_str() {
+                ui.label(RichText::new(format!("Couldn't set up Spotify: {e}")).color(DANGER).size(12.5));
+            }
             ui.add_space(14.0);
-            let status = format!("Engine: {}   ·   Spotify: {}", if r.engine_ok { "running" } else { "offline" }, if r.connected { "connected" } else { "not connected" });
-            ui.label(RichText::new(status).color(MUTED).size(12.5));
+            ui.label(RichText::new(format!("Engine: {}", if r.engine_ok { "running" } else { "offline" })).color(MUTED).size(12.5));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if chip(ui, None, "Open data folder", white_a(20), Color32::WHITE, 32.0).clicked() { let _ = std::process::Command::new("explorer").arg(data_dir()).spawn(); }

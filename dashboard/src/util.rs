@@ -54,24 +54,69 @@ pub fn parse_hhmm(s: &str) -> Option<(u16, u16)> {
     (h < 24 && m < 60).then_some((h, m))
 }
 
-pub fn spotify_running() -> bool {
+/// Process ids of every running Spotify.exe.
+fn spotify_pids() -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut pids = vec![];
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE { return false; }
+        if snap == INVALID_HANDLE_VALUE { return pids; }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = false;
         if Process32FirstW(snap, &mut e) != 0 {
             loop {
                 let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("Spotify.exe") { found = true; break; }
+                if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("Spotify.exe") { pids.push(e.th32ProcessID); }
                 if Process32NextW(snap, &mut e) == 0 { break; }
             }
         }
         CloseHandle(snap);
-        found
+    }
+    pids
+}
+
+pub fn spotify_running() -> bool { !spotify_pids().is_empty() }
+
+/// True while Spotify is playing something: its window title is then "Artist - Song"
+/// (it's just "Spotify" / "Spotify Premium" when idle). Used so we never restart it mid-song.
+pub fn spotify_playing() -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
+    struct Ctx { pids: Vec<u32>, playing: bool }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> i32 {
+        let ctx = unsafe { &mut *(lp as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if ctx.pids.contains(&pid) {
+            let mut buf = [0u16; 512];
+            let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+            let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            if t.contains(" - ") && !t.starts_with("Spotify") { ctx.playing = true; return 0; }
+        }
+        1
+    }
+    let mut ctx = Ctx { pids: spotify_pids(), playing: false };
+    if ctx.pids.is_empty() { return false; }
+    unsafe { EnumWindows(Some(each), &mut ctx as *mut Ctx as LPARAM) };
+    ctx.playing
+}
+
+/// Close Spotify and wait (up to ~6s) until it's gone.
+pub fn kill_spotify() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill").args(["/F", "/IM", "Spotify.exe"]).creation_flags(CREATE_NO_WINDOW).output();
+    for _ in 0..60 {
+        if !spotify_running() { std::thread::sleep(std::time::Duration::from_millis(300)); return; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Start Spotify normally (window shown).
+pub fn open_spotify() -> bool {
+    match crate::patch::spotify_dir() {
+        Some(d) => Command::new(d.join("Spotify.exe")).creation_flags(DETACHED_PROCESS).spawn().is_ok(),
+        None => false,
     }
 }
 

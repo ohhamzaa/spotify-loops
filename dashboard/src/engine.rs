@@ -35,6 +35,16 @@ struct Shared {
     run: Mutex<Option<RunInfo>>,
     player: Mutex<Value>,
     bridge: Arc<Bridge>,
+    patch: Mutex<PatchState>,
+}
+
+/// Bridge-install state, shown in the dashboard.
+#[derive(Serialize, Clone, Default)]
+struct PatchState {
+    status: &'static str,
+    /// Installed, but Spotify is busy playing — it picks the bridge up on its next start.
+    restart_needed: bool,
+    error: Option<String>,
 }
 
 enum Req {
@@ -80,12 +90,13 @@ pub fn run() {
     let cfg = load_config();
     set_autostart(cfg.settings.start_with_windows);
     log(&format!("engine started (bridge port {})", bridge.port));
-    let sh = Arc::new(Shared { cfg: Mutex::new(cfg), run: Mutex::new(None), player: Mutex::new(Value::Null), bridge });
+    let sh = Arc::new(Shared { cfg: Mutex::new(cfg), run: Mutex::new(None), player: Mutex::new(Value::Null), bridge, patch: Mutex::new(PatchState::default()) });
     let (tx, rx) = mpsc::channel::<Req>();
 
     { let sh = sh.clone(); spawn(move || poll_player(sh)); }
     { let sh = sh.clone(); spawn(move || watch_spotify(sh)); }
     { let sh = sh.clone(); spawn(move || runner(sh, rx)); }
+    { let sh = sh.clone(); spawn(move || keep_patched(sh)); }
 
     for req in server.incoming_requests() {
         let (sh, tx) = (sh.clone(), tx.clone());
@@ -119,6 +130,48 @@ fn watch_spotify(sh: Arc<Shared>) {
         }
         was_running = running;
         sleep(Duration::from_millis(1500));
+    }
+}
+
+// ───────────── bridge install (see patch.rs) ─────────────
+
+/// Close Spotify (if open), install the bridge, and reopen it.
+fn patch_now(sh: &Shared) -> Result<(), String> {
+    let was_running = spotify_running();
+    if was_running { SUPPRESS_POP_UNTIL.store(now_ms() + 30_000, Ordering::SeqCst); kill_spotify(); }
+    let r = crate::patch::apply();
+    if was_running { open_spotify(); }
+    let mut p = sh.patch.lock().unwrap();
+    p.status = crate::patch::status().as_str();
+    p.restart_needed = false;
+    p.error = r.as_ref().err().cloned();
+    r
+}
+
+/// Keeps the bridge installed: first run, and again after every Spotify update.
+/// Never interrupts music: if Spotify is playing, it waits (the dashboard offers a button).
+fn keep_patched(sh: Arc<Shared>) {
+    loop {
+        let st = crate::patch::status();
+        let want = sh.cfg.lock().unwrap().settings.spotify_bridge;
+        let mut restart_needed = false;
+        if want && st == crate::patch::Status::Needed && !sh.bridge.connected() {
+            if !spotify_running() {
+                if let Err(e) = crate::patch::apply() { log(&format!("patch failed: {e}")); sh.patch.lock().unwrap().error = Some(e); }
+            } else if !spotify_playing() {
+                log("Spotify is open without the bridge -> restarting it once to install");
+                let _ = patch_now(&sh);
+            } else {
+                restart_needed = true;
+            }
+        }
+        {
+            let mut p = sh.patch.lock().unwrap();
+            p.status = crate::patch::status().as_str();
+            p.restart_needed = restart_needed;
+            if p.status == "ok" { p.error = None; }
+        }
+        sleep(Duration::from_secs(5));
     }
 }
 
@@ -324,6 +377,7 @@ fn handle(sh: Arc<Shared>, tx: mpsc::Sender<Req>, mut req: tiny_http::Request) {
             "connected": sh.bridge.connected(),
             "bridge_port": sh.bridge.port,
             "player": sh.player.lock().unwrap().clone(),
+            "patch": sh.patch.lock().unwrap().clone(),
             "run": sh.run.lock().unwrap().clone(),
         })),
         ("GET", "/config") => Ok(serde_json::to_value(&*sh.cfg.lock().unwrap()).unwrap_or(Value::Null)),
@@ -351,6 +405,22 @@ fn handle(sh: Arc<Shared>, tx: mpsc::Sender<Req>, mut req: tiny_http::Request) {
             let _ = tx.send(r);
             Ok(json!({}))
         }
+        ("POST", "/patch") => match arg["action"].as_str() {
+            Some("remove") => {
+                sh.cfg.lock().unwrap().settings.spotify_bridge = false;
+                save_config(&sh.cfg.lock().unwrap());
+                let was_running = spotify_running();
+                if was_running { SUPPRESS_POP_UNTIL.store(now_ms() + 30_000, Ordering::SeqCst); kill_spotify(); }
+                let r = crate::patch::remove();
+                if was_running { open_spotify(); }
+                r.map(|_| json!({}))
+            }
+            _ => {
+                sh.cfg.lock().unwrap().settings.spotify_bridge = true;
+                save_config(&sh.cfg.lock().unwrap());
+                patch_now(&sh).map(|_| json!({}))
+            }
+        },
         ("POST", "/quit") => { quit = true; Ok(json!({})) }
         _ => Err("not found".into()),
     };

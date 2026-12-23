@@ -71,9 +71,11 @@ pub struct Settings {
     /// Run the background engine at Windows login.
     pub start_with_windows: bool,
     pub accent: [u8; 3],
+    /// Keep the bridge script installed in Spotify (re-added after Spotify updates).
+    pub spotify_bridge: bool,
 }
 impl Default for Settings {
-    fn default() -> Self { Self { open_with_spotify: true, start_with_windows: true, accent: [30, 215, 96] } }
+    fn default() -> Self { Self { open_with_spotify: true, start_with_windows: true, accent: [30, 215, 96], spotify_bridge: true } }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]

@@ -89,7 +89,7 @@ impl Bridge {
     }
 
     pub fn call(&self, cmd: &str, args: Value, timeout: Duration) -> Result<Value, String> {
-        let tx = self.out.lock().unwrap().clone().ok_or("Spotify isn't connected (open Spotify; if it just updated, run setup.ps1)")?;
+        let tx = self.out.lock().unwrap().clone().ok_or("Spotify isn't connected yet (open Spotify; Spotify Loops connects to it by itself)")?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (rtx, rrx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, rtx);

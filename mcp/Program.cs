@@ -1,5 +1,5 @@
 // Spotify MCP server (stdio) that drives the real Spotify desktop app.
-//  - Bridge: a Spicetify extension inside the app connects here over a local WebSocket and runs
+//  - Bridge: the Spotify Loops script inside the app (dashboard/src/inject.js) connects here over a local WebSocket and runs
 //    commands on the app's own player (search, play anything, queue, like, volume...). No web API.
 //  - Fallback: Windows media session (SMTC) for play/pause/skip/now-playing if the bridge isn't loaded.
 using System.Collections.Concurrent;
@@ -223,7 +223,7 @@ static class Bridge
         if (!await WaitConnected(4500))
             throw new ToolError(Port == 0
                 ? "All bridge ports 4774-4778 are busy (too many Spotify MCP servers running)."
-                : "The in-app bridge isn't connected. Spotify was probably updated and lost the mod: run mcp\\setup.ps1 (or `spicetify apply`).");
+                : "The in-app bridge isn't connected. Run Spotify Loops (it installs the bridge into Spotify and keeps it there after updates), then open Spotify.");
         var sock = ws!;
         var id = Interlocked.Increment(ref nextId);
         var tcs = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);

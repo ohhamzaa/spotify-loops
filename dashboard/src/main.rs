@@ -7,6 +7,7 @@ mod bridge;
 mod engine;
 mod icons;
 mod model;
+mod patch;
 mod ui;
 mod util;
 
