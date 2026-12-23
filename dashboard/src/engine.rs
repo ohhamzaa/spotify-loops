@@ -214,13 +214,14 @@ fn play_current(sh: &Shared, r: &mut Run) {
     r.last_check = now;
     log(&format!("▶ {} — {} ({} min)", it.name, it.artist, r.set.minutes_of(&it)));
     r.note.clear();
-    for attempt in 0..3 {
+    for attempt in 0..6 {
         match start_item(sh, &it) {
-            Ok(()) => return,
+            Ok(()) => { r.note.clear(); return; }
             Err(e) => {
                 log(&format!("   play failed: {e}"));
                 r.note = e;
-                if attempt < 2 { ensure_spotify(sh); }
+                // Spotify may have only just opened: give it a moment instead of burning the retries.
+                if attempt < 5 { sleep(Duration::from_secs(2)); ensure_spotify(sh); }
             }
         }
     }

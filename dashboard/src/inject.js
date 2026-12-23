@@ -55,12 +55,13 @@
   }
 
   let P = null, tries = 0;
-  (function wait() {
+  function wait() {
     tries++;
     const raw = findPlatform();
-    if (raw) { const x = expand(raw); if (x.PlayerAPI) { P = x; return; } }
+    if (raw) { const x = expand(raw); if (x.PlayerAPI) { P = x; start(); return; } }
     setTimeout(wait, 400);
-  })();
+  }
+  setTimeout(wait, 0); // after the rest of this file has loaded
 
   // ── player state ──
   const API = () => P.PlayerAPI;
@@ -288,8 +289,10 @@
     ws.onclose = () => open.delete(port);
     ws.onerror = () => {};
   }
-  // Connect right away (commands wait until the player is found).
-  const tick = () => PORTS.forEach(connect);
-  tick();
-  setInterval(tick, 2000);
+  // Only connect once the player is found: to the engine, "connected" means "ready to play".
+  function start() {
+    const tick = () => PORTS.forEach(connect);
+    tick();
+    setInterval(tick, 2000);
+  }
 })();
