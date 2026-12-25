@@ -26,13 +26,21 @@ jobs:
       - run: cargo build --release && mkdir out && cp target/release/spotify-loops out/SpotifyLoops-linux
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: dashboard/out }
+  linux-test:
+    needs: linux
+    runs-on: ubuntu-24.04 # Spotify itself doesn't install on 22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: linux, path: dashboard/out }
       - name: Install Spotify
         run: |
           curl -sS https://download.spotify.com/debian/pubkey_5384CE82BA52C83A.asc | sudo gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/spotify.gpg
           echo "deb https://repository.spotify.com stable non-free" | sudo tee /etc/apt/sources.list.d/spotify.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq spotify-client xvfb dbus-x11 libasound2 libgtk-3-0 libnss3 libgbm1 libxss1 libxkbcommon-x11-0
+          sudo apt-get install -y -qq spotify-client xvfb dbus-x11 libasound2t64 libgtk-3-0t64 libnss3 libgbm1 libxss1 libxkbcommon-x11-0
           sudo chown -R "$USER" /usr/share/spotify/Apps # what the app asks your password for
+      - run: chmod +x out/SpotifyLoops-linux
       - run: LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash tests/unix.sh out/SpotifyLoops-linux shots
       - uses: actions/upload-artifact@v4
         if: always()
@@ -54,6 +62,15 @@ jobs:
           codesign --force --sign - out/SpotifyLoops-macos
       - uses: actions/upload-artifact@v4
         with: { name: macos, path: dashboard/out }
+  # Doesn't hold up a release yet: the Mac version is marked as untested.
+  macos-test:
+    needs: macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: macos, path: dashboard/out }
+      - run: chmod +x out/SpotifyLoops-macos
       - run: brew install --cask spotify
       - run: bash tests/unix.sh out/SpotifyLoops-macos shots
       - uses: actions/upload-artifact@v4
@@ -61,7 +78,7 @@ jobs:
         with: { name: macos-screenshots, path: dashboard/shots }
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, macos]
+    needs: [windows, linux, linux-test, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
