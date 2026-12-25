@@ -1,4 +1,4 @@
-//! WebSocket server the in-app Spicetify extension connects to (it tries ports 4774-4778).
+//! WebSocket server the script inside Spotify (inject.js) connects to (it tries ports 4774-4778).
 //! `call()` sends a command to the Spotify app and waits for its reply.
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ impl Bridge {
             }
         };
         let Ok(mut ws) = tungstenite::accept_hdr(stream, check) else { return };
-        let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(10)));
+        let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(25)));
 
         let (tx, rx) = mpsc::channel::<String>();
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -105,12 +105,13 @@ impl Bridge {
     pub fn cmd(&self, cmd: &str, args: Value) -> Result<Value, String> { self.call(cmd, args, Duration::from_secs(8)) }
 
     /// Wait until the extension connects (launching Spotify if it isn't running).
-    pub fn wait_connected(&self, secs: u64) -> bool {
+    pub fn wait_connected(&self, secs: u64, cancel: impl Fn() -> bool) -> bool {
         if self.connected() { return true; }
         if !crate::util::spotify_running() { crate::util::launch_spotify(); }
         for _ in 0..secs * 10 {
             std::thread::sleep(Duration::from_millis(100));
             if self.connected() { return true; }
+            if cancel() { return false; }
         }
         false
     }

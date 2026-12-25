@@ -55,6 +55,9 @@ pub fn status() -> Status {
     if tagged && current { Status::Ok } else { Status::Needed }
 }
 
+/// Is our script in Spotify right now (any version of it)?
+pub fn installed() -> bool { spotify_dir().is_some_and(|d| d.join("Apps").join("xpui").join(SCRIPT_FILE).exists()) }
+
 /// Apply the patch. Spotify must not be running (it holds xpui.spa open).
 pub fn apply() -> Result<(), String> {
     let dir = spotify_dir().ok_or("Spotify (desktop app from spotify.com) isn't installed")?;

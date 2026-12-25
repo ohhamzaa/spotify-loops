@@ -1,47 +1,102 @@
 # Spotify Loops
 
-Put a song on repeat for a set time (say, one hour), then move on to the next song and do the same.
-Made for falling asleep to music: schedules, a sleep timer and fade-out included.
+**Put a song on repeat for an hour, then move on to the next one, all night.**
 
-It drives the **real Spotify desktop app**: no Web API, no developer account, no browser player,
-no Spicetify. One exe, nothing else to install.
+Spotify can repeat one song forever, or play a list once. This does the thing in between: each song repeats
+for as long as you choose, then the next song takes over. Made for falling asleep to music.
+
+Free, open source ([MIT](LICENSE)), Windows only. It controls the normal Spotify desktop app: no browser player,
+no developer account, no Spicetify.
 
 ![Spotify Loops dashboard](docs/screenshot.png)
 
-## What's in here
-
-| Folder | What it is |
-| --- | --- |
-| [`dashboard/`](dashboard) | Rust + egui app. A tiny background engine (~2.5 MB RAM) runs loops and schedules; the dashboard is where you build loops. It also connects itself to Spotify. |
-| [`mcp/`](mcp) | Optional MCP server so an AI assistant can control Spotify too (uses the same in-app bridge). |
-
-## Features
-- Loops: a list of songs, each repeated for its own time (default 60 min), then the next one
-- Repeat the whole list, shuffle order, pause or keep playing when it's done
-- Fade out at the end, set the volume when a loop starts, sleep timer
-- Schedules: start a loop at a time on chosen days (it opens Spotify if it's closed)
-- Search Spotify and add songs, or add whatever is playing right now
-- Starts with Windows; the dashboard pops up when Spotify opens
-- Arabic / Hebrew titles display correctly (right-to-left text)
-
 ## Install (Windows)
 
-Use the desktop Spotify from [spotify.com](https://www.spotify.com/download/) (the Microsoft Store version can't be connected).
+**[Download SpotifyLoops.exe](../../releases/latest/download/SpotifyLoops.exe)** and double-click it. That's the whole setup.
 
-1. Download `SpotifyLoops.exe` from [Releases](../../releases/latest), put it anywhere, and run it.
-2. That's it. It connects to Spotify by itself (Spotify restarts once, a few seconds), starts with
-   Windows, and pops up when you open Spotify.
+It installs itself (no admin needed), connects to Spotify, and opens. Spotify restarts once, for a few seconds.
+From then on it starts with Windows and pops up when you open Spotify. You can delete the download.
+
+Prefer a command? Paste this into PowerShell:
+```powershell
+irm https://raw.githubusercontent.com/ohhamzaa/spotify-loops/main/install.ps1 | iex
+```
+
+- **Windows says it "protected your PC"?** The exe isn't code-signed. Click *More info*, then *Run anyway*.
+- **Which Spotify?** The desktop one from [spotify.com](https://www.spotify.com/download/windows/). The Microsoft Store version can't be connected.
+- **Update:** download the new version and double-click it. Your loops are kept.
+- **Uninstall:** Windows Settings → Apps → Spotify Loops. Spotify goes back to stock.
 
 When Spotify updates, Spotify Loops reconnects by itself. It never restarts Spotify while music is playing:
 if it needs to, the sidebar says **Restart Spotify to connect** and you click it when it suits you.
-To undo everything, turn off Settings → **Connect to Spotify** (Spotify goes back to stock).
 
-**Build from source instead** (needs [Rust](https://rustup.rs)):
+## How to use it
+
+1. **Add songs.** Search on the right and press **+**, or play a song in Spotify and press **Add what's playing**.
+2. **Choose how long each one repeats.** It's 60 minutes to start with. Click the time next to a song to change it.
+3. **Press the green play button.** You can close the window; the loop keeps going.
+
+Handy extras, further down the same page:
+
+| I want to... | Use |
+| --- | --- |
+| Stop the music after I fall asleep | **Sleep timer** and **Fade out** |
+| Start by itself every night | **Schedule** (the PC has to be on and awake at that time) |
+| Keep going until I stop it | **Repeat the list** (on by default) |
+| Mix up the order | **Shuffle order** |
+| Always start quietly | **Volume** |
+
+You can edit a loop while it plays. Pausing Spotify also pauses the timer, and if Spotify crashes the loop picks up
+again by itself. **Stop** ends the loop but leaves the song playing. The PC won't go to sleep while a loop runs.
+
+## If something's wrong
+
+| What you see | What to do |
+| --- | --- |
+| *Restart Spotify to connect* | Click it. Music stops for a few seconds. |
+| *Needs Spotify from spotify.com* | You have the Microsoft Store version. Uninstall it and get the desktop one from the link. |
+| Something else | [Open an issue](../../issues) and attach `engine.log` (Settings → **Open saved loops folder**). It lists the songs you looped. |
+
+## Is it safe?
+
+- Everything stays on your PC. There's no account, tracking or server of ours. It only talks to Spotify, from inside the app you're already signed in to.
+- It adds one small script to Spotify's app files and keeps a backup of the original. Turn off Settings → **Connect to Spotify**,
+  or uninstall, and Spotify is back to normal.
+- All the code is here, and you can build the exe yourself (below).
+- It isn't made or endorsed by Spotify, and it changes files in Spotify's app, so use it at your own risk.
+
+---
+
+# For developers
+
+| Folder | What it is |
+| --- | --- |
+| [`dashboard/`](dashboard) | The app (Rust + egui): a small background engine that runs loops, and the window. |
+| [`mcp/`](mcp) | Optional: lets an AI assistant control Spotify through the same connection (C#). |
+
+## Build it yourself
+Needs [Rust](https://rustup.rs) with the MSVC build tools.
 ```powershell
 cd dashboard
+cargo test
 cargo build --release
 Start-Process target\release\spotify-loops.exe
 ```
+That installs your build, like the download does. Add `--portable` to run it without installing.
+
+Changes are welcome: open an issue or a pull request. The [source map](dashboard/README.md) says what each file does.
+
+## How it works
+- Spotify's UI is a web app shipped as `%APPDATA%\Spotify\Apps\xpui.spa` (a zip). Spotify Loops unpacks it
+  to `Apps\xpui\` (Spotify loads the folder when the zip is gone), keeps a copy of the original, and adds one
+  `<script>` tag for [`inject.js`](dashboard/src/inject.js). This is the same trick Spicetify uses, minus everything else:
+  Spotify's own code isn't changed. See [`patch.rs`](dashboard/src/patch.rs).
+- The script finds the app's internal player object through React, then connects out to
+  `ws://127.0.0.1:4774-4778` and runs commands on Spotify's own player (play, repeat, volume, search...).
+  Everything stays on your machine.
+- Engine API: `127.0.0.1:4790`. Dashboard single-instance lock: `127.0.0.1:4791`.
+- Already use Spicetify? That's fine: Spotify Loops just adds its script next to it.
+- Config and log: `%APPDATA%\spotify-loops\` (`config.json`, `engine.log`).
 
 ## Optional: let an AI control Spotify (MCP)
 `mcp/` also builds a stdio [MCP](https://modelcontextprotocol.io) server (needs the .NET 10 SDK) with these tools:
@@ -54,21 +109,5 @@ dotnet publish -c Release -o dist
 claude mcp add spotify -- "$PWD\dist\spotify-mcp.exe"
 ```
 
-## How it works
-- Spotify's UI is a web app shipped as `%APPDATA%\Spotify\Apps\xpui.spa` (a zip). Spotify Loops unpacks it
-  to `Apps\xpui\` (Spotify loads the folder when the zip is gone), keeps a copy of the original, and adds one
-  `<script>` tag for [`inject.js`](dashboard/src/inject.js). This is the same trick Spicetify uses, minus everything else:
-  Spotify's own code isn't changed. See [`patch.rs`](dashboard/src/patch.rs).
-- The script finds the app's internal player object through React, then connects out to
-  `ws://127.0.0.1:4774-4778` and runs commands on Spotify's own player (play, repeat, volume, search...).
-  Everything stays on your machine.
-- Engine API: `127.0.0.1:4790`. Dashboard single-instance lock: `127.0.0.1:4791`.
-- Config and log: `%APPDATA%\spotify-loops\` (`config.json`, `engine.log`).
-
-## Notes
-- Windows only.
-- Not affiliated with or endorsed by Spotify. It modifies the Spotify client's UI files; use it at your own risk.
-- Already use Spicetify? That's fine: Spotify Loops just adds its script next to it.
-
 ## License
-[MIT](LICENSE)
+[MIT](LICENSE): use it, change it and share it freely.

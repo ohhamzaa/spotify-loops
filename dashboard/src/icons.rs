@@ -73,7 +73,16 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
                 p.add(Shape::convex_polygon(right, c, Stroke::NONE));
                 p.add(Shape::convex_polygon(left, c, Stroke::NONE));
             } else {
-                p.add(Shape::closed_line(pts, st));
+                // Points bunch up at the notch and the tip, which makes the outline shoot out spikes there:
+                // draw each half without the bunched points and join them with a round dot.
+                for half in [&pts[0..=32], &pts[32..=64]] {
+                    let (a, b) = (half[0], half[32]);
+                    let mut l = vec![a];
+                    l.extend(half.iter().filter(|q| q.distance(a) > s * 0.07 && q.distance(b) > s * 0.07));
+                    l.push(b);
+                    p.add(Shape::line(l, st));
+                }
+                for q in [pts[0], pts[32]] { p.circle_filled(q, w * 0.5, c); }
             }
         }
         Volume | VolumeLow | Mute => {

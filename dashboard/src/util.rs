@@ -31,7 +31,7 @@ pub fn log(msg: &str) {
     }
 }
 
-pub struct LocalTime { pub weekday_mon0: usize, pub hour: u16, pub minute: u16, pub second: u16, pub date: String }
+pub struct LocalTime { pub weekday_mon0: usize, pub hour: u16, pub minute: u16, pub second: u16, pub ms: u16, pub date: String }
 
 pub fn local_time() -> LocalTime {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -43,8 +43,30 @@ pub fn local_time() -> LocalTime {
         hour: st.wHour,
         minute: st.wMinute,
         second: st.wSecond,
+        ms: st.wMilliseconds,
         date: format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay),
     }
+}
+
+/// Local wall-clock minutes since 1970-01-01.
+pub fn local_minutes() -> i64 {
+    let t = local_time();
+    let n = |a: usize, b: usize| t.date[a..b].parse::<i64>().unwrap_or(0);
+    days_from_civil(n(0, 4), n(5, 7), n(8, 10)) * 1440 + t.hour as i64 * 60 + t.minute as i64
+}
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Stop Windows from going to sleep while a loop runs (the screen can still turn off).
+/// Tied to the calling thread, so always call it from the runner thread.
+pub fn keep_awake(on: bool) {
+    use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
 }
 
 /// Parse "HH:MM" (also "H:MM").
@@ -156,4 +178,15 @@ pub fn set_autostart(on: bool) {
 pub fn fmt_ms(ms: u64) -> String {
     let s = ms / 1000;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn civil_days() {
+        assert_eq!(super::days_from_civil(1970, 1, 1), 0);
+        assert_eq!(super::days_from_civil(2026, 12, 25), 20812);
+        assert_eq!(super::days_from_civil(2028, 3, 1) - super::days_from_civil(2028, 2, 28), 2);
+        assert_eq!((super::local_minutes().div_euclid(1440) + 3).rem_euclid(7) as usize, super::local_time().weekday_mon0);
+    }
 }

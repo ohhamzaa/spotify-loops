@@ -10,13 +10,13 @@ use eframe::egui::{
 };
 use serde_json::{Value, json};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ───────────── engine API client ─────────────
 
-fn api(path: &str, body: Option<&Value>) -> Result<Value, String> {
+pub fn api(path: &str, body: Option<&Value>) -> Result<Value, String> {
     let url = format!("http://{API}{path}");
     let res = match body {
         Some(b) => ureq::post(&url).header("Content-Type", "application/json").send(b.to_string()),
@@ -28,7 +28,17 @@ fn api(path: &str, body: Option<&Value>) -> Result<Value, String> {
 }
 
 fn ensure_engine() {
-    if api("/status", None).is_ok() { return; }
+    if let Ok(st) = api("/status", None) {
+        // An engine from an older version, or from before it was installed: swap it for this version (never mid-loop).
+        let me = std::env::current_exe().unwrap_or_default().display().to_string();
+        let same = st["version"] == env!("CARGO_PKG_VERSION") && st["exe"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(&me));
+        if same || !st["run"].is_null() || std::env::args().any(|a| a == "--tour") { return; }
+        let _ = api("/quit", Some(&json!({})));
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if std::net::TcpStream::connect(API).is_err() { break; }
+        }
+    }
     spawn_self(&["--daemon"]);
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(100));
@@ -46,7 +56,8 @@ pub fn run() {
         Err(_) => { let _ = std::net::TcpStream::connect(GUI_LOCK); return; }
     };
     ensure_engine();
-    let mut cfg = api("/config", None).ok().and_then(|v| serde_json::from_value::<Config>(v).ok()).unwrap_or_default();
+    let mut cfg = api("/config", None).ok().and_then(|v| serde_json::from_value::<Config>(v).ok())
+        .unwrap_or_else(crate::engine::load_config); // never start from an empty list: saving it would wipe the real loops
     if tour_dir.is_some() { cfg = tour_config(cfg); }
     let mut vp = egui::ViewportBuilder::default();
     if tour_dir.is_some() { vp = vp.with_position([-12000.0, -12000.0]); }
@@ -69,7 +80,7 @@ pub fn run() {
 const TITLE: &str = "Spotify Loops";
 
 /// Window/taskbar icon, drawn in code: a green disc with an open loop ring.
-fn app_icon() -> egui::IconData {
+pub fn app_icon() -> egui::IconData {
     const N: u32 = 64;
     let mut rgba = vec![0u8; (N * N * 4) as usize];
     for y in 0..N {
@@ -119,6 +130,8 @@ struct Remote {
     player: Value,
     run: Value,
     fetched: Option<Instant>,
+    /// Last engine message already shown.
+    alert_seen: u64,
 }
 
 type Toast = Arc<Mutex<Option<(String, Instant)>>>;
@@ -140,6 +153,13 @@ struct App {
     accent_applied: [u8; 3],
     vol_drag: Option<f32>,
     seek_drag: Option<f32>,
+    /// Just-released slider values, shown until Spotify confirms (else the knob jumps back for a moment).
+    vol_hold: Option<(f32, Instant)>,
+    seek_hold: Option<(f32, Instant)>,
+    vol_sent: Option<Instant>,
+    /// Bumped per search so a slow old answer can't replace a newer one.
+    search_seq: Arc<AtomicU64>,
+    save_failed: Arc<AtomicBool>,
     last_vol: f32,
     confirm_delete: bool,
     title_styled: bool,
@@ -182,7 +202,7 @@ fn hue(id: u64) -> Color32 {
 fn setup_fonts(ctx: &egui::Context) {
     let mut f = FontDefinitions::default();
     let mut loaded = vec![];
-    for (name, file) in [("segoe", "segoeui.ttf"), ("segoe_sb", "seguisb.ttf"), ("segoe_bl", "seguibl.ttf"), ("segoe_sym", "seguisym.ttf")] {
+    for (name, file) in [("segoe", "segoeui.ttf"), ("segoe_sb", "seguisb.ttf"), ("segoe_bl", "seguibl.ttf"), ("segoe_b", "segoeuib.ttf"), ("segoe_sym", "seguisym.ttf")] {
         if let Ok(bytes) = std::fs::read(format!(r"C:\Windows\Fonts\{file}")) {
             f.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
             loaded.push(name);
@@ -194,6 +214,8 @@ fn setup_fonts(ctx: &egui::Context) {
     let base = prop.clone();
     for (fam, file) in [("bold", "segoe_sb"), ("black", "segoe_bl")] {
         let mut v = base.clone();
+        // Semibold/Black have no Arabic letters; Bold does, so Arabic titles stay bold too.
+        if loaded.contains(&"segoe_b") { v.insert(0, "segoe_b".into()); }
         if loaded.contains(&file) { v.insert(0, file.into()); }
         f.families.insert(FontFamily::Name(fam.into()), v);
     }
@@ -522,10 +544,10 @@ fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
 fn total_minutes(s: &LoopSet) -> f64 { s.items.iter().map(|i| s.minutes_of(i)).sum() }
 
 const DAY_MS: i64 = 86_400_000;
-fn local_ms_of_day() -> i64 { let t = local_time(); (t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64) * 1000 }
+fn local_ms_of_day() -> i64 { let t = local_time(); (t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64) * 1000 + t.ms as i64 }
 /// Wall-clock "HH:MM" for a future/past unix-ms timestamp.
 fn clock(ms: u64) -> String {
-    let tod = (local_ms_of_day() + (ms as i64 - now_ms() as i64)).rem_euclid(DAY_MS);
+    let tod = (local_ms_of_day() + (ms as i64 - now_ms() as i64) + 500).rem_euclid(DAY_MS); // +0.5 s so 23:00 never flickers to 22:59
     format!("{:02}:{:02}", tod / 3_600_000, (tod / 60_000) % 60)
 }
 /// How many times a song of `dur` ms plays in `minutes`.
@@ -534,6 +556,7 @@ fn plays(minutes: f64, dur: Option<u64>) -> Option<u64> {
 }
 
 fn fmt_minutes(m: f64) -> String {
+    if m > 0.0 && m < 1.0 { return format!("{} s", (m * 60.0).round()); }
     let m = m.round() as u64;
     if m >= 60 { if m % 60 == 0 { format!("{} h", m / 60) } else { format!("{} h {} m", m / 60, m % 60) } } else { format!("{m} min") }
 }
@@ -569,7 +592,8 @@ fn next_run(s: &Schedule) -> Option<String> {
 }
 
 enum Act {
-    Start(usize),
+    /// None = from the top (or a random song when shuffling).
+    Start(Option<usize>),
     Stop,
     Remove(usize),
     Up(usize),
@@ -592,11 +616,13 @@ fn cols(l: f32, r: f32, has_starts: bool) -> Cols {
 /// Why Spotify isn't connected, in plain words.
 fn not_connected_reason(r: &Remote) -> &'static str {
     match r.patch["status"].as_str() {
-        Some("no_spotify") => "Install Spotify from spotify.com",
-        Some("store_app") => "Microsoft Store Spotify isn't supported",
+        Some("no_spotify") => "Get Spotify for desktop",
+        Some("store_app") => "Needs Spotify from spotify.com",
         _ if r.patch["restart_needed"] == true => "Restart Spotify to connect",
-        Some("needed") => "Setting up Spotify…",
-        _ => "Waiting for Spotify",
+        Some("needed") if r.patch["running"] == true => "Setting up Spotify…",
+        _ if r.patch["running"] == false => "Spotify is closed. Open it",
+        _ if r.patch["stuck"] == true => "Not responding. Restart Spotify",
+        _ => "Connecting to Spotify…",
     }
 }
 
@@ -609,8 +635,10 @@ impl App {
         apply_theme(&cc.egui_ctx, accent(&cfg));
 
         let remote = Arc::new(Mutex::new(Remote::default()));
+        let toast: Toast = Default::default();
         {
-            let (remote, ctx) = (remote.clone(), cc.egui_ctx.clone());
+            let (remote, ctx, toast) = (remote.clone(), cc.egui_ctx.clone(), toast.clone());
+            let (mut down, mut first) = (0u32, true);
             std::thread::spawn(move || loop {
                 let r = api("/status", None);
                 {
@@ -618,13 +646,30 @@ impl App {
                     match r {
                         Ok(v) => {
                             m.engine_ok = true;
+                            down = 0;
+                            let id = v["alert"][0].as_u64().unwrap_or(0);
+                            if id != m.alert_seen {
+                                m.alert_seen = id;
+                                // Skip old news from before this window opened.
+                                if !first || now_ms().saturating_sub(id) < 5_000 {
+                                    *toast.lock().unwrap() = Some((v["alert"][1].as_str().unwrap_or("").to_string(), Instant::now()));
+                                }
+                            }
+                            first = false;
                             m.connected = v["connected"] == true;
                             m.player = v["player"].clone();
                             m.patch = v["patch"].clone();
                             m.run = v["run"].clone();
                             m.fetched = Some(Instant::now());
                         }
-                        Err(_) => { m.engine_ok = false; m.connected = false; }
+                        Err(_) => {
+                            m.engine_ok = false;
+                            m.connected = false;
+                            m.run = Value::Null;
+                            // The engine died: bring it back.
+                            down += 1;
+                            if down % 20 == 5 { spawn_self(&["--daemon"]); }
+                        }
                     }
                 }
                 ctx.request_repaint();
@@ -641,7 +686,8 @@ impl App {
         Self {
             remote, pushed: cfg.clone(), accent_applied: cfg.settings.accent, cfg, dirty_since: None, sel: 0,
             search: String::new(), searched: String::new(), search_edit_at: None, results: Default::default(),
-            searching: Default::default(), settings_open: false, focus, toast: Default::default(), vol_drag: None,
+            searching: Default::default(), settings_open: false, focus, toast, vol_drag: None,
+            vol_hold: None, seek_hold: None, vol_sent: None, search_seq: Default::default(), save_failed: Default::default(),
             seek_drag: None, last_vol: 50.0, confirm_delete: false, title_styled: false,
             renaming: false, rename_started: false, tour: None, fake_run: false, tour_hover: None, tour_click: None, tour_scroll: None,
         }
@@ -654,7 +700,29 @@ impl App {
             if let Err(e) = api(path, Some(&body)) { *toast.lock().unwrap() = Some((e, Instant::now())); }
         });
     }
-    fn cmd(&self, cmd: &str, args: Value) { self.post("/cmd", json!({ "cmd": cmd, "args": args })); }
+    /// Start a loop. Saves pending edits first, so the engine never starts an outdated version.
+    fn start_loop(&mut self, set_id: u64, from: Option<usize>) {
+        if self.tour.is_some() { return; }
+        self.pushed = self.cfg.clone();
+        self.dirty_since = None;
+        let (toast, cfg) = (self.toast.clone(), serde_json::to_value(&self.cfg).unwrap_or(Value::Null));
+        std::thread::spawn(move || {
+            let r = api("/config", Some(&cfg)).and_then(|_| api("/run", Some(&json!({ "action": "start", "set_id": set_id, "from": from }))));
+            if let Err(e) = r { *toast.lock().unwrap() = Some((e, Instant::now())); }
+        });
+    }
+    fn cmd(&self, cmd: &str, args: Value) {
+        let (toast, remote, body) = (self.toast.clone(), self.remote.clone(), json!({ "cmd": cmd, "args": args }));
+        std::thread::spawn(move || match api("/cmd", Some(&body)) {
+            // The answer is the new player state: show it now instead of at the next poll.
+            Ok(v) => if v["playing"].is_boolean() && v["uri"].is_string() {
+                let mut m = remote.lock().unwrap();
+                m.player = v;
+                m.fetched = Some(Instant::now());
+            },
+            Err(e) => *toast.lock().unwrap() = Some((e, Instant::now())),
+        });
+    }
     fn say(&self, msg: impl Into<String>) { *self.toast.lock().unwrap() = Some((msg.into(), Instant::now())); }
 
     fn run_search(&mut self) {
@@ -663,12 +731,20 @@ impl App {
         if q.is_empty() || q == self.searched { return; }
         self.searched = q.clone();
         let (results, searching, toast) = (self.results.clone(), self.searching.clone(), self.toast.clone());
+        let (seq, mine) = (self.search_seq.clone(), self.search_seq.fetch_add(1, Ordering::SeqCst) + 1);
         searching.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
-            match api("/cmd", Some(&json!({ "cmd": "search", "args": { "query": q, "type": "track", "limit": 10 } }))) {
+            let r = api("/cmd", Some(&json!({ "cmd": "search", "args": { "query": q, "type": "track", "limit": 20 } })));
+            if seq.load(Ordering::SeqCst) != mine { return; }
+            match r {
                 Ok(Value::Array(a)) => *results.lock().unwrap() = a,
                 Ok(_) => results.lock().unwrap().clear(),
-                Err(e) => *toast.lock().unwrap() = Some((e, Instant::now())),
+                Err(e) => {
+                    results.lock().unwrap().clear();
+                    // Spotify's technical details go to nobody's benefit in a toast.
+                    let msg = if e.starts_with("Search failed") { "No results from Spotify. Try again in a moment.".into() } else { e };
+                    *toast.lock().unwrap() = Some((msg, Instant::now()));
+                }
             }
             searching.store(false, Ordering::SeqCst);
         });
@@ -676,12 +752,15 @@ impl App {
 
     fn sync_config(&mut self) {
         if self.tour.is_some() { return; } // tour edits are for screenshots only
-        if self.cfg == self.pushed { self.dirty_since = None; return; }
+        let retry = self.save_failed.load(Ordering::SeqCst) && self.remote.lock().unwrap().engine_ok;
+        if retry { self.save_failed.store(false, Ordering::SeqCst); }
+        if self.cfg == self.pushed && !retry { self.dirty_since = None; return; }
         let since = *self.dirty_since.get_or_insert_with(Instant::now);
         if since.elapsed() > Duration::from_millis(350) {
             self.pushed = self.cfg.clone();
             self.dirty_since = None;
-            self.post("/config", serde_json::to_value(&self.cfg).unwrap_or(Value::Null));
+            let (failed, body) = (self.save_failed.clone(), serde_json::to_value(&self.cfg).unwrap_or(Value::Null));
+            std::thread::spawn(move || { if api("/config", Some(&body)).is_err() { failed.store(true, Ordering::SeqCst); } });
         }
     }
 
@@ -771,7 +850,7 @@ impl App {
             let foot = Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 52.0), pos2(rect.right() - 8.0, rect.bottom() - 6.0));
             ui.painter().hline(foot.x_range(), foot.top(), Stroke::new(1.0, white_a(12)));
             let (dot, label) = match (r.engine_ok, r.connected) {
-                (false, _) => (DANGER, "Engine offline"),
+                (false, _) => (Color32::from_rgb(230, 170, 50), "Starting up…"),
                 (true, false) => (Color32::from_rgb(230, 170, 50), not_connected_reason(r)),
                 (true, true) => (acc, "Connected to Spotify"),
             };
@@ -781,14 +860,16 @@ impl App {
                 Rect::from_center_size(pos2(foot.right() - 22.0, foot.center().y), vec2(32.0, 32.0))
             } else {
                 ui.painter().circle_filled(pos2(foot.left() + 14.0, foot.center().y), 4.0, dot);
-                let restart = r.engine_ok && !r.connected && r.patch["restart_needed"] == true;
+                let installed = !matches!(r.patch["status"].as_str(), Some("no_spotify" | "store_app"));
+                let closed = r.patch["running"] == false;
+                let restart = r.engine_ok && !r.connected && self.cfg.settings.spotify_bridge && (!installed || closed || r.patch["restart_needed"] == true || r.patch["stuck"] == true);
                 let lr = text(ui.painter(), pos2(foot.left() + 26.0, foot.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.5), if restart { Color32::WHITE } else { MUTED }, foot.width() - 70.0);
                 if restart {
                     let resp = ui.interact(lr.expand(4.0), egui::Id::unique("restart_spotify"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Restart Spotify now to finish setup (your music stops for a few seconds)");
+                        .on_hover_text(if !installed { "Opens the download page. Spotify Loops connects by itself once it's installed." } else if closed { "Open Spotify" } else { "Restart Spotify now to connect (your music stops for a few seconds)" });
                     if resp.hovered() { ui.painter().hline(lr.x_range(), lr.bottom() + 1.0, Stroke::new(1.0, Color32::WHITE)); }
-                    if resp.clicked() { restart_spotify = true; }
+                    if resp.clicked() { if !installed { let _ = std::process::Command::new("explorer").arg("https://www.spotify.com/download/windows/").spawn(); } else if closed { open_spotify(); } else { restart_spotify = true; } }
                 }
                 Rect::from_center_size(pos2(foot.right() - 18.0, foot.center().y), vec2(32.0, 32.0))
             };
@@ -889,8 +970,8 @@ impl App {
                     ui.painter().circle_filled(pr.center(), 28.0 + hv * 1.5, mix(acc, Color32::WHITE, 0.12 * hv));
                     icons::paint(ui.painter(), Rect::from_center_size(pr.center() + vec2(if is_running { 0.0 } else { 1.5 }, 0.0), vec2(22.0, 22.0)),
                         if is_running { Icon::Stop } else { Icon::Play }, BLACK);
-                    let presp = presp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if is_running { "Stop the loop" } else { "Start the loop" });
-                    if presp.clicked() { acts.push(if is_running { Act::Stop } else { Act::Start(0) }); }
+                    let presp = presp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if is_running { "Stop looping (the song keeps playing)" } else { "Start the loop" });
+                    if presp.clicked() { acts.push(if is_running { Act::Stop } else { Act::Start(None) }); }
                     ui.add_space(12.0);
                     let more = icon_btn(ui, 40.0, Icon::More, MUTED, "More options");
                     mark(ui, "more", more.rect);
@@ -933,6 +1014,8 @@ impl App {
                             starts[cur] = Some(st);
                             let mut tt = end;
                             for (i, slot) in starts.iter_mut().enumerate().skip(cur + 1) { *slot = Some(tt); tt += min_ms(set, i); }
+                            // The list starts over, so songs before this one get their next turn.
+                            if set.repeat_list { for i in 0..cur { starts[i] = Some(tt); tt += min_ms(set, i); } }
                         }
                     }
                     stop_at = run_stop;
@@ -968,11 +1051,23 @@ impl App {
                 ui.add_space(8.0);
 
                 if n == 0 {
-                    let (er, _) = ui.allocate_exact_size(vec2(w, 120.0), Sense::hover());
-                    let p = ui.painter();
-                    icons::paint(p, Rect::from_center_size(er.center() - vec2(0.0, 26.0), vec2(30.0, 30.0)), Icon::Note, FAINT);
-                    text(p, er.center() + vec2(0.0, 6.0), Align2::CENTER_CENTER, "No songs yet", bold(15.0), Color32::WHITE, w);
-                    text(p, er.center() + vec2(0.0, 28.0), Align2::CENTER_CENTER, "Search on the right, or play something in Spotify and press “Add what's playing”.", FontId::proportional(13.0), MUTED, w - 48.0);
+                    // First use: say exactly what to do.
+                    ui.add_space(8.0);
+                    let steps = [
+                        ("Add a song", "Search on the right, then press + next to it"),
+                        ("Choose how long it repeats", "Each song repeats for 60 minutes. Click its time to change it"),
+                        ("Press the green play button", "Songs play in order, each one on repeat until its time is up"),
+                    ];
+                    for (k, (title, sub)) in steps.into_iter().enumerate() {
+                        let (er, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
+                        let p = ui.painter();
+                        let cc = pos2(er.left() + 42.0, er.center().y);
+                        p.circle_filled(cc, 14.0, white_a(22));
+                        text(p, cc, Align2::CENTER_CENTER, &(k + 1).to_string(), bold(13.5), Color32::WHITE, 28.0);
+                        let tw = er.right() - 24.0 - (cc.x + 28.0);
+                        text(p, pos2(cc.x + 28.0, cc.y - 1.0), Align2::LEFT_BOTTOM, title, bold(14.5), Color32::WHITE, tw);
+                        text(p, pos2(cc.x + 28.0, cc.y + 2.0), Align2::LEFT_TOP, sub, FontId::proportional(13.0), MUTED, tw);
+                    }
                 }
 
                 for i in 0..n {
@@ -998,7 +1093,7 @@ impl App {
                     // index / play-from-here / equalizer
                     let ir = Rect::from_center_size(pos2(c.idx, cy), vec2(30.0, 30.0));
                     if hovered {
-                        if icon_at(ui, ir, rid.with("play"), Icon::Play, Color32::WHITE, "Start the loop from this song", true).clicked() { acts.push(Act::Start(i)); }
+                        if icon_at(ui, ir, rid.with("play"), Icon::Play, Color32::WHITE, "Start the loop from this song", true).clicked() { acts.push(Act::Start(Some(i))); }
                     } else if current && playing {
                         icons::eq(ui.painter(), Rect::from_center_size(ir.center(), vec2(14.0, 14.0)), acc, t);
                     } else {
@@ -1048,7 +1143,7 @@ impl App {
                         None => "How long this song repeats. Drag or type to change.".into(),
                     };
                     if resp_m.on_hover_text(tip).changed() { it.minutes = Some(m); }
-                    if resp.double_clicked() { acts.push(Act::Start(i)); }
+                    if resp.double_clicked() { acts.push(Act::Start(Some(i))); }
                 }
                 ui.add_space(36.0);
 
@@ -1058,7 +1153,7 @@ impl App {
                         pill_style(ui, None);
                         ui.add_sized([96.0, 28.0], egui::DragValue::new(&mut set.default_minutes).range(0.5..=1440.0).speed(1.0).max_decimals(1).suffix(" min"));
                     });
-                    setting_row(ui, "Loop the list", "Go back to the first song after the last one", false, |ui| { toggle(ui, &mut set.repeat_list, acc); });
+                    setting_row(ui, "Repeat the list", "Start again from the first song after the last one", false, |ui| { toggle(ui, &mut set.repeat_list, acc); });
                     setting_row(ui, "Shuffle order", "Play the songs in a random order", false, |ui| { toggle(ui, &mut set.shuffle_order, acc); });
                     setting_row(ui, "When it's over", "What Spotify does after the loop ends", false, |ui| {
                         segmented(ui, &mut set.end_action, &[("continue", "Keep playing"), ("pause", "Pause")]);
@@ -1079,7 +1174,8 @@ impl App {
                         if toggle(ui, &mut on, acc).changed() { set.stop_after_hours = on.then_some(8.0); }
                         if let Some(h) = set.stop_after_hours.as_mut() {
                             pill_style(ui, None);
-                            ui.add_sized([80.0, 28.0], egui::DragValue::new(h).range(0.25..=48.0).speed(0.25).max_decimals(2).suffix(" h"));
+                            ui.add_sized([80.0, 28.0], egui::DragValue::new(h).range(0.25..=48.0).speed(0.25).max_decimals(2)
+                                .custom_formatter(|v, _| format!("{}", (v * 100.0).round() / 100.0)).suffix(" h"));
                         }
                     });
                 });
@@ -1124,7 +1220,7 @@ impl App {
                 });
                 ui.add_space(10.0);
                 egui::Frame::new().inner_margin(Margin::symmetric(28, 0)).show(ui, |ui| {
-                    ui.label(RichText::new("Spotify opens in the background if it's closed. The engine starts with Windows, so schedules still work after a restart.").color(FAINT).size(12.0));
+                    ui.label(RichText::new("Spotify opens in the background if it's closed. Spotify Loops starts with Windows, so schedules still work after a restart. Your PC has to be on and awake at that time; it won't fall asleep while a loop runs.").color(FAINT).size(12.0));
                 });
                 ui.add_space(32.0);
             });
@@ -1135,7 +1231,7 @@ impl App {
         for a in acts {
             match a {
                 Act::Stop => self.post("/run", json!({ "action": "stop" })),
-                Act::Start(from) => self.post("/run", json!({ "action": "start", "set_id": set_id, "from": from })),
+                Act::Start(from) => self.start_loop(set_id, from),
                 Act::Remove(i) => { self.cfg.sets[sel].items.remove(i); }
                 Act::Up(i) => self.cfg.sets[sel].items.swap(i, i - 1),
                 Act::Down(i) => self.cfg.sets[sel].items.swap(i, i + 1),
@@ -1184,6 +1280,9 @@ impl App {
                     self.search.clear();
                     self.searched.clear();
                     self.results.lock().unwrap().clear();
+                    self.search_seq.fetch_add(1, Ordering::SeqCst); // forget a search still in flight
+                    self.searching.store(false, Ordering::SeqCst);
+                    self.search_edit_at = None;
                 }
             }
             if te.changed() { self.search_edit_at = Some(Instant::now()); }
@@ -1191,7 +1290,7 @@ impl App {
             ui.add_space(12.0);
 
             let results = self.results.lock().unwrap().clone();
-            let searching = self.searching.load(Ordering::SeqCst);
+            let searching = self.searching.load(Ordering::SeqCst) || (self.search_edit_at.is_some() && self.search.trim().chars().count() >= 2);
             if self.search.trim().is_empty() || (results.is_empty() && !searching && self.searched.is_empty()) {
                 let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 200.0), Sense::hover());
                 let p = ui.painter();
@@ -1310,7 +1409,7 @@ impl App {
         let mut right_l = rect.right();
         ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(vec2(14.0, 0.0))).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if chip(ui, Some(Icon::Stop), "Stop", Color32::WHITE, BLACK, 32.0).on_hover_text("Stop the loop").clicked() { self.post("/run", json!({ "action": "stop" })); }
+            if chip(ui, Some(Icon::Stop), "Stop", Color32::WHITE, BLACK, 32.0).on_hover_text("Stop looping (the song keeps playing)").clicked() { self.post("/run", json!({ "action": "stop" })); }
             if chip(ui, Some(Icon::Next), "Next song", white_a(26), Color32::WHITE, 32.0).on_hover_text("Skip to the next song in the loop").clicked() { self.post("/run", json!({ "action": "skip" })); }
             if chip(ui, None, "+30 min", white_a(26), Color32::WHITE, 32.0).on_hover_text("Keep this song going 30 minutes longer").clicked() { self.post("/run", json!({ "action": "extend", "minutes": 30 })); }
             if chip(ui, None, "+10 min", white_a(26), Color32::WHITE, 32.0).on_hover_text("Keep this song going 10 minutes longer").clicked() { self.post("/run", json!({ "action": "extend", "minutes": 10 })); }
@@ -1319,7 +1418,9 @@ impl App {
             let big = text(ui.painter(), pos2(tr.right() - 30.0, tr.center().y - 1.0), Align2::RIGHT_BOTTOM, &fmt_ms(left), bold(19.0), Color32::WHITE, 100.0);
             text(ui.painter(), pos2(tr.right(), big.bottom() - 3.0), Align2::RIGHT_BOTTOM, "left", FontId::proportional(12.0), MUTED, 30.0);
             let (line2, c2) = if let Some(n) = run["note"].as_str().filter(|n| !n.is_empty()) {
-                (n.to_string(), DANGER)
+                (n.to_string(), if n.ends_with('…') { MUTED } else { DANGER })
+            } else if run["paused"] == true {
+                ("Paused".into(), MUTED)
             } else if let Some(stop) = run["stop_at_ms"].as_u64() {
                 (format!("Sleep timer {}", fmt_ms(stop.saturating_sub(now))), MUTED)
             } else {
@@ -1379,7 +1480,7 @@ impl App {
         let hv = ui.ctx().animate_bool_with_time(presp.id, presp.hovered(), 0.1);
         ui.painter().circle_filled(pr.center(), 17.0 + hv, Color32::WHITE);
         icons::paint(ui.painter(), Rect::from_center_size(pr.center() + vec2(if playing { 0.0 } else { 1.0 }, 0.0), vec2(15.0, 15.0)), if playing { Icon::Pause } else { Icon::Play }, BLACK);
-        if presp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if playing { "Pause" } else { "Play" }).clicked() { self.cmd("toggle", json!({})); }
+        if presp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if playing { "Pause (Space)" } else { "Play (Space)" }).clicked() { self.cmd("toggle", json!({})); }
         if icon_at(ui, Rect::from_center_size(pos2(cx + 46.0, by), vec2(32.0, 32.0)), egui::Id::unique("next"), Icon::Next, MUTED, "Next", true).clicked() { self.cmd("next", json!({})); }
         let rep = p["repeat"].as_str().unwrap_or("off").to_string();
         let (ri, rc, next, tip) = match rep.as_str() {
@@ -1393,6 +1494,9 @@ impl App {
 
         let dur = p["duration_ms"].as_f64().unwrap_or(0.0) as f32;
         let mut pos = p["position_ms"].as_f64().unwrap_or(0.0) as f32;
+        if let Some((ms, at)) = self.seek_hold {
+            if at.elapsed() > Duration::from_millis(2500) || (pos - ms).abs() < 2500.0 { self.seek_hold = None; } else { pos = ms; }
+        }
         if playing { if let Some(t) = r.fetched { pos += t.elapsed().as_millis() as f32; } }
         pos = pos.min(dur);
         let sw = (rect.width() - side * 2.0 - 100.0).clamp(160.0, 620.0);
@@ -1401,7 +1505,7 @@ impl App {
         let (sresp, ptr) = bar_at(ui, srect, egui::Id::unique("seek"), if dur > 0.0 { pos / dur } else { 0.0 }, acc);
         if let Some(f) = ptr { self.seek_drag = Some(f * dur); }
         if sresp.drag_stopped() || sresp.clicked() {
-            if let Some(ms) = self.seek_drag.take() { self.cmd("seek", json!({ "seconds": ms / 1000.0 })); }
+            if let Some(ms) = self.seek_drag.take() { self.seek_hold = Some((ms, Instant::now())); self.cmd("seek", json!({ "seconds": ms / 1000.0 })); }
         }
         let shown = self.seek_drag.unwrap_or(pos);
         let tf = FontId::proportional(11.5);
@@ -1409,12 +1513,24 @@ impl App {
         text(ui.painter(), pos2(srect.right() + 10.0, sy), Align2::LEFT_CENTER, &fmt_ms(dur as u64), tf, MUTED, 50.0);
 
         // right: volume
-        let vol = self.vol_drag.unwrap_or(p["volume"].as_f64().unwrap_or(0.0) as f32);
+        let mut vol = p["volume"].as_f64().unwrap_or(0.0) as f32;
+        if let Some((v, at)) = self.vol_hold {
+            if at.elapsed() > Duration::from_millis(2500) || (vol - v).abs() < 1.5 { self.vol_hold = None; } else { vol = v; }
+        }
+        vol = self.vol_drag.unwrap_or(vol);
         let vr = Rect::from_min_max(pos2(rect.right() - 110.0, cy - 8.0), pos2(rect.right() - 4.0, cy + 8.0));
         let (vresp, vptr) = bar_at(ui, vr, egui::Id::unique("vol"), vol / 100.0, acc);
-        if let Some(f) = vptr { self.vol_drag = Some(f * 100.0); }
+        if let Some(f) = vptr {
+            let v = f * 100.0;
+            // Hear the change while dragging, not only after letting go.
+            if self.vol_drag.is_some_and(|o| (o - v).abs() >= 1.0) && self.vol_sent.is_none_or(|t| t.elapsed() > Duration::from_millis(150)) {
+                self.vol_sent = Some(Instant::now());
+                self.cmd("volume", json!({ "percent": v.round() }));
+            }
+            self.vol_drag = Some(v);
+        }
         if vresp.drag_stopped() || vresp.clicked() {
-            if let Some(v) = self.vol_drag.take() { self.cmd("volume", json!({ "percent": v.round() })); }
+            if let Some(v) = self.vol_drag.take() { self.vol_hold = Some((v, Instant::now())); self.cmd("volume", json!({ "percent": v.round() })); }
         }
         let vi = if vol < 1.0 { Icon::Mute } else if vol < 50.0 { Icon::VolumeLow } else { Icon::Volume };
         let vir = Rect::from_center_size(pos2(vr.left() - 20.0, cy), vec2(30.0, 30.0));
@@ -1459,7 +1575,7 @@ impl App {
                 }
             });
             let was_on = s.spotify_bridge;
-            let sub = if r.connected { "Connected".to_string() } else if !s.spotify_bridge { "Off: loops can't control Spotify".to_string() } else { not_connected_reason(r).to_string() };
+            let sub = if r.connected { "Connected".to_string() } else if !s.spotify_bridge { "Off. Loops can't play until this is on".to_string() } else { not_connected_reason(r).to_string() };
             setting_row(ui, "Connect to Spotify", &sub, false, |ui| { toggle(ui, &mut s.spotify_bridge, acc); });
             let now_on = s.spotify_bridge;
             if was_on != now_on {
@@ -1470,12 +1586,17 @@ impl App {
                 ui.label(RichText::new(format!("Couldn't set up Spotify: {e}")).color(DANGER).size(12.5));
             }
             ui.add_space(14.0);
-            ui.label(RichText::new(format!("Engine: {}", if r.engine_ok { "running" } else { "offline" })).color(MUTED).size(12.5));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"), "  ·  Free and open source")).color(MUTED).size(12.5));
+                if ui.link(RichText::new("See the code and help").size(12.5)).on_hover_text("Opens github.com/ohhamzaa/spotify-loops").clicked() {
+                    let _ = std::process::Command::new("explorer").arg("https://github.com/ohhamzaa/spotify-loops").spawn();
+                }
+            });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if chip(ui, None, "Open data folder", white_a(20), Color32::WHITE, 32.0).clicked() { let _ = std::process::Command::new("explorer").arg(data_dir()).spawn(); }
-                if chip(ui, None, "Quit engine", white_a(10), DANGER, 32.0)
-                    .on_hover_text("Stops loops and schedules until you sign in again or reopen this app").clicked() { quit = true; }
+                if chip(ui, None, "Open saved loops folder", white_a(20), Color32::WHITE, 32.0).clicked() { let _ = std::process::Command::new("explorer").arg(data_dir()).spawn(); }
+                if chip(ui, None, "Quit completely", white_a(10), DANGER, 32.0)
+                    .on_hover_text("Closing the window keeps loops and schedules going. This stops everything until you open the app again.").clicked() { quit = true; }
             });
         });
         if close || resp.should_close() { self.settings_open = false; }
@@ -1511,6 +1632,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Closing the window right after an edit must not lose it.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let unsaved = self.cfg != self.pushed || self.save_failed.load(Ordering::SeqCst);
+        if self.tour.is_none() && unsaved { let _ = api("/config", Some(&serde_json::to_value(&self.cfg).unwrap_or(Value::Null))); }
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.tour.is_none() { return; }
         raw.focused = true;
@@ -1547,6 +1674,9 @@ impl eframe::App for App {
             }
         }
         let running = !r.run.is_null();
+        if self.tour.is_none() && !self.settings_open && !self.confirm_delete && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.cmd("toggle", json!({}));
+        }
 
         egui::Panel::bottom("player").exact_size(84.0).frame(egui::Frame::new().fill(BLACK).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| self.player_bar(ui, &r));
         if running {
@@ -1683,14 +1813,14 @@ impl App {
             if name == "toast" { self.say("Loop duplicated"); }
             if name != "search" { self.search.clear(); self.searched.clear(); self.results.lock().unwrap().clear(); }
         }
-        if frames == if name == "search" { 100 } else { 4 } {
+        if frames == if name == "search" { 300 } else { 4 } {
             match poke {
                 Poke::Hover(m) => self.tour_hover = marked(ctx, m).map(|r| r.center()),
                 Poke::Click(m) => { self.tour_click = marked(ctx, m).map(|r| r.center()); self.tour_hover = self.tour_click; }
                 Poke::Nothing => {}
             }
         }
-        let wait = if step == 0 { 150 } else if name == "search" { 110 } else { 45 };
+        let wait = if step == 0 { 150 } else if name == "search" { 330 } else { 45 };
         if frames >= wait {
             let t = self.tour.as_mut().unwrap();
             let path = t.dir.join(format!("{step:02}_{name}.png"));
