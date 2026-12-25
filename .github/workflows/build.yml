@@ -46,7 +46,7 @@ jobs:
         if: always()
         with: { name: linux-screenshots, path: dashboard/shots }
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel # builds for both kinds of Mac; the Apple silicon machines are often all taken
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
