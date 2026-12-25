@@ -1,0 +1,76 @@
+# Builds and tests on all three systems. Pushing a tag like v0.4.0 also makes a draft release with the builds.
+name: build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+    working-directory: dashboard
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+      - run: cargo build --release && mkdir out && cp target/release/spotify-loops.exe out/SpotifyLoops.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dashboard/out }
+  linux:
+    runs-on: ubuntu-22.04 # oldest one available, so the build also runs on older systems
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+      - run: cargo build --release && mkdir out && cp target/release/spotify-loops out/SpotifyLoops-linux
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: dashboard/out }
+      - name: Install Spotify
+        run: |
+          curl -sS https://download.spotify.com/debian/pubkey_5384CE82BA52C83A.asc | sudo gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/spotify.gpg
+          echo "deb https://repository.spotify.com stable non-free" | sudo tee /etc/apt/sources.list.d/spotify.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq spotify-client xvfb dbus-x11 libasound2 libgtk-3-0 libnss3 libgbm1 libxss1 libxkbcommon-x11-0
+          sudo chown -R "$USER" /usr/share/spotify/Apps # what the app asks your password for
+      - run: LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash tests/unix.sh out/SpotifyLoops-linux shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-screenshots, path: dashboard/shots }
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - run: cargo test
+      - name: Build for Apple silicon and Intel
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir out
+          lipo -create -output out/SpotifyLoops-macos target/{aarch64,x86_64}-apple-darwin/release/spotify-loops
+          codesign --force --sign - out/SpotifyLoops-macos
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: dashboard/out }
+      - run: brew install --cask spotify
+      - run: bash tests/unix.sh out/SpotifyLoops-macos shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: macos-screenshots, path: dashboard/shots }
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: files }
+      - run: gh release create "$GITHUB_REF_NAME" --draft files/{windows,linux,macos}/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

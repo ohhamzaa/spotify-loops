@@ -1,15 +1,16 @@
 #![windows_subsystem = "windows"]
 //! Spotify Loops: put songs on repeat for N minutes each, rotate, schedule, sleep timer.
-//!   spotify-loops.exe            → dashboard (starts the engine if needed)
-//!   spotify-loops.exe --daemon   → background engine only (what Windows starts at login)
-//!   spotify-loops.exe --portable → dashboard, without installing itself first
-//!   spotify-loops.exe --uninstall
+//!   spotify-loops            → dashboard (starts the engine if needed)
+//!   spotify-loops --daemon   → background engine only (starts at login)
+//!   spotify-loops --portable → dashboard, without installing itself first
+//!   spotify-loops --uninstall
 mod bidi;
 mod bridge;
 mod engine;
 mod icons;
 mod install;
 mod model;
+mod os;
 mod patch;
 mod plan;
 mod ui;

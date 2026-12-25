@@ -60,6 +60,8 @@ struct PatchState {
     restart_needed: bool,
     running: bool,
     stuck: bool,
+    /// Spotify's files are off limits until the user allows it.
+    no_access: bool,
     error: Option<String>,
 }
 
@@ -156,6 +158,8 @@ fn watch_spotify(sh: Arc<Shared>) {
 /// Close Spotify (if open), install the bridge, and reopen it.
 fn patch_now(sh: &Shared) -> Result<(), String> {
     let _one = sh.patching.lock().unwrap();
+    // Don't close Spotify for nothing.
+    if !crate::patch::can_write() { return Err(crate::os::NO_ACCESS.into()); }
     let was_running = spotify_running();
     if was_running { SUPPRESS_POP_UNTIL.store(now_ms() + 30_000, Ordering::SeqCst); kill_spotify(); }
     let r = crate::patch::apply();
@@ -171,6 +175,7 @@ fn patch_now(sh: &Shared) -> Result<(), String> {
 /// Never interrupts music: if Spotify is playing, it waits (the dashboard offers a button).
 fn keep_patched(sh: Arc<Shared>) {
     let mut stuck_since: Option<u64> = None;
+    let mut retry_at = 0;
     loop {
         let st = crate::patch::status();
         let want = sh.cfg.lock().unwrap().settings.spotify_bridge;
@@ -178,13 +183,16 @@ fn keep_patched(sh: Arc<Shared>) {
         let running = spotify_running();
         // Open for a while but never connected: offer a restart instead of waiting forever.
         if running && !sh.bridge.connected() { stuck_since.get_or_insert_with(now_ms); } else { stuck_since = None; }
-        if want && st == crate::patch::Status::Needed && !sh.bridge.connected() {
-            if !spotify_running() {
+        let needed = want && st == crate::patch::Status::Needed && !sh.bridge.connected();
+        let no_access = needed && !crate::patch::can_write();
+        // After a failure wait a minute, so Spotify isn't restarted over and over.
+        if needed && !no_access && now_ms() >= retry_at {
+            if !running {
                 let _one = sh.patching.lock().unwrap();
-                if let Err(e) = crate::patch::apply() { log(&format!("patch failed: {e}")); sh.patch.lock().unwrap().error = Some(e); }
+                if let Err(e) = crate::patch::apply() { log(&format!("patch failed: {e}")); sh.patch.lock().unwrap().error = Some(e); retry_at = now_ms() + 60_000; }
             } else if !spotify_playing() {
                 log("Spotify is open without the bridge -> restarting it once to install");
-                let _ = patch_now(&sh);
+                if let Err(e) = patch_now(&sh) { log(&format!("patch failed: {e}")); retry_at = now_ms() + 60_000; }
             } else {
                 restart_needed = true;
             }
@@ -194,6 +202,7 @@ fn keep_patched(sh: Arc<Shared>) {
             p.status = crate::patch::status().as_str();
             p.restart_needed = restart_needed;
             p.running = running;
+            p.no_access = no_access;
             p.stuck = want && stuck_since.is_some_and(|t| now_ms() - t > 40_000);
             if p.status == "ok" { p.error = None; }
         }
@@ -321,8 +330,11 @@ fn tick(sh: &Shared, r: &mut Run) -> bool {
             sh.alert("Loop stopped because Spotify was closed");
             return false;
         }
-        if !spotify_running() { r.reopened_at = now; log("   Spotify closed mid-loop, reopening it"); }
         r.note = "Reconnecting to Spotify…".into();
+        // Still there: reloading, or taking its time to close. Look again next tick instead of deciding now.
+        if spotify_running() { return true; }
+        r.reopened_at = now;
+        log("   Spotify closed mid-loop, reopening it");
         publish(sh, Some(r));
         ensure_spotify(sh);
         r.last_tick = now_ms();
@@ -510,7 +522,11 @@ fn handle(sh: Arc<Shared>, tx: mpsc::Sender<Req>, mut req: tiny_http::Request) {
             _ => {
                 sh.cfg.lock().unwrap().settings.spotify_bridge = true;
                 save_config(&sh.cfg.lock().unwrap());
-                patch_now(&sh).map(|_| json!({}))
+                let access = match (arg["action"].as_str(), spotify_apps()) {
+                    (Some("access"), Some(apps)) if !crate::patch::can_write() => request_access(&apps),
+                    _ => Ok(()),
+                };
+                access.and_then(|_| patch_now(&sh)).map(|_| json!({}))
             }
         },
         ("POST", "/quit") => { quit = true; Ok(json!({})) }

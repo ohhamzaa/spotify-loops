@@ -68,7 +68,7 @@ impl LoopSet {
 pub struct Settings {
     /// Pop the dashboard open when Spotify starts.
     pub open_with_spotify: bool,
-    /// Run the background engine at Windows login.
+    /// Run the background engine at login.
     pub start_with_windows: bool,
     pub accent: [u8; 3],
     /// Keep the bridge script installed in Spotify (re-added after Spotify updates).

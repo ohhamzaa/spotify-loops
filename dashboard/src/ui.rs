@@ -9,6 +9,7 @@ use eframe::egui::{
     Rect, Response, RichText, Sense, Shape, Stroke, Ui, UiBuilder, pos2, vec2,
 };
 use serde_json::{Value, json};
+use std::io::Read;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,13 +61,14 @@ pub fn run() {
         .unwrap_or_else(crate::engine::load_config); // never start from an empty list: saving it would wipe the real loops
     if tour_dir.is_some() { cfg = tour_config(cfg); }
     let mut vp = egui::ViewportBuilder::default();
-    if tour_dir.is_some() { vp = vp.with_position([-12000.0, -12000.0]); }
+    if tour_dir.is_some() && cfg!(windows) { vp = vp.with_position([-12000.0, -12000.0]); } // out of the way
     let options = eframe::NativeOptions {
         viewport: vp
             .with_title(TITLE)
+            .with_app_id("spotify-loops")
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([940.0, 620.0])
-            .with_icon(Arc::new(app_icon())),
+            .with_icon(Arc::new(app_icon(64))),
         ..Default::default()
     };
     let _ = eframe::run_native(TITLE, options, Box::new(move |cc| {
@@ -77,46 +79,35 @@ pub fn run() {
     }));
 }
 
-const TITLE: &str = "Spotify Loops";
+pub const TITLE: &str = "Spotify Loops";
 
 /// Window/taskbar icon, drawn in code: a green disc with an open loop ring.
-pub fn app_icon() -> egui::IconData {
-    const N: u32 = 64;
-    let mut rgba = vec![0u8; (N * N * 4) as usize];
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 + 0.5 - 32.0, y as f32 + 0.5 - 32.0);
+pub fn app_icon(n: u32) -> egui::IconData {
+    let k = n as f32 / 64.0; // designed on a 64-pixel grid
+    let mut rgba = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = ((x as f32 + 0.5) / k - 32.0, (y as f32 + 0.5) / k - 32.0);
             let d = (dx * dx + dy * dy).sqrt();
             let a = dy.atan2(dx);
-            let disc = (31.5 - d).clamp(0.0, 1.0);
+            let disc = ((31.5 - d) * k).clamp(0.0, 1.0);
             let gap = a > -1.75 && a < -0.95;
-            let ring = if gap { 0.0 } else { ((d - 12.5).min(19.5 - d) + 0.5).clamp(0.0, 1.0) };
+            let ring = if gap { 0.0 } else { ((d - 12.5).min(19.5 - d) * k + 0.5).clamp(0.0, 1.0) };
             // arrow tip at the end of the ring
             let (tx, ty) = (dx - 16.0 * (-0.95f32).cos(), dy - 16.0 * (-0.95f32).sin());
             let tip = if tx.abs() + ty.abs() < 7.0 && a > -1.3 && a < -0.6 { 1.0 } else { 0.0 };
-            let k = 1.0 - f32::max(ring, tip);
-            let i = ((y * N + x) * 4) as usize;
-            rgba[i..i + 4].copy_from_slice(&[(30.0 * k) as u8, (215.0 * k) as u8, (96.0 * k) as u8, (disc * 255.0) as u8]);
+            let dark = 1.0 - f32::max(ring, tip);
+            let i = ((y * n + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&[(30.0 * dark) as u8, (215.0 * dark) as u8, (96.0 * dark) as u8, (disc * 255.0) as u8]);
         }
     }
-    egui::IconData { rgba, width: N, height: N }
+    egui::IconData { rgba, width: n, height: n }
 }
 
-/// Paint the Windows title bar black so it blends into the app (Win 11). Returns false until the window exists.
-fn style_title_bar() -> bool {
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
-    let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd.is_null() { return false; }
-        let set = |attr: i32, v: u32| { DwmSetWindowAttribute(hwnd, attr as _, &v as *const u32 as *const _, 4); };
-        set(DWMWA_USE_IMMERSIVE_DARK_MODE as i32, 1);
-        set(DWMWA_CAPTION_COLOR as i32, 0x0000_0000);
-        set(DWMWA_BORDER_COLOR as i32, 0x0020_2020);
-        set(DWMWA_TEXT_COLOR as i32, 0x00B3_B3B3);
-    }
-    true
+pub fn icon_png(n: u32) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(vec![]);
+    if let Some(img) = image::RgbaImage::from_raw(n, n, app_icon(n).rgba) { let _ = img.write_to(&mut png, image::ImageFormat::Png); }
+    png.into_inner()
 }
 
 // ───────────── state ─────────────
@@ -162,6 +153,7 @@ struct App {
     save_failed: Arc<AtomicBool>,
     last_vol: f32,
     confirm_delete: bool,
+    confirm_uninstall: bool,
     title_styled: bool,
     renaming: bool,
     rename_started: bool,
@@ -201,24 +193,27 @@ fn hue(id: u64) -> Color32 {
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut f = FontDefinitions::default();
-    let mut loaded = vec![];
-    for (name, file) in [("segoe", "segoeui.ttf"), ("segoe_sb", "seguisb.ttf"), ("segoe_bl", "seguibl.ttf"), ("segoe_b", "segoeuib.ttf"), ("segoe_sym", "seguisym.ttf")] {
-        if let Ok(bytes) = std::fs::read(format!(r"C:\Windows\Fonts\{file}")) {
-            f.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-            loaded.push(name);
-        }
+    let want = fonts();
+    let mut names: Vec<(Face, String)> = vec![];
+    let mut load = |f: &mut FontDefinitions, faces: &[Face]| -> Vec<String> {
+        faces.iter().filter_map(|face| {
+            if let Some((_, n)) = names.iter().find(|(x, _)| x == face) { return Some(n.clone()); }
+            let mut data = FontData::from_owned(std::fs::read(&face.path).ok()?);
+            data.index = face.index;
+            if let Some(w) = face.weight { data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", w)]); }
+            let name = format!("sys{}", names.len());
+            f.font_data.insert(name.clone(), Arc::new(data));
+            names.push((face.clone(), name.clone()));
+            Some(name)
+        }).collect()
+    };
+    let (regular, bold, black, fallback) = (load(&mut f, &want.regular), load(&mut f, &want.bold), load(&mut f, &want.black), load(&mut f, &want.fallback));
+    let builtin = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let base: Vec<String> = regular.into_iter().chain(builtin).chain(fallback).collect();
+    for (fam, own) in [("bold", bold), ("black", black)] {
+        f.families.insert(FontFamily::Name(fam.into()), own.into_iter().chain(base.iter().cloned()).collect());
     }
-    let prop = f.families.get_mut(&FontFamily::Proportional).unwrap();
-    if loaded.contains(&"segoe") { prop.insert(0, "segoe".into()); }
-    if loaded.contains(&"segoe_sym") { prop.push("segoe_sym".into()); }
-    let base = prop.clone();
-    for (fam, file) in [("bold", "segoe_sb"), ("black", "segoe_bl")] {
-        let mut v = base.clone();
-        // Semibold/Black have no Arabic letters; Bold does, so Arabic titles stay bold too.
-        if loaded.contains(&"segoe_b") { v.insert(0, "segoe_b".into()); }
-        if loaded.contains(&file) { v.insert(0, file.into()); }
-        f.families.insert(FontFamily::Name(fam.into()), v);
-    }
+    f.families.insert(FontFamily::Proportional, base);
     ctx.set_fonts(f);
 }
 
@@ -617,11 +612,12 @@ fn cols(l: f32, r: f32, has_starts: bool) -> Cols {
 fn not_connected_reason(r: &Remote) -> &'static str {
     match r.patch["status"].as_str() {
         Some("no_spotify") => "Get Spotify for desktop",
-        Some("store_app") => "Needs Spotify from spotify.com",
+        Some("unsupported") => UNSUPPORTED,
+        _ if r.patch["no_access"] == true => NO_ACCESS,
         _ if r.patch["restart_needed"] == true => "Restart Spotify to connect",
         Some("needed") if r.patch["running"] == true => "Setting up Spotify…",
         _ if r.patch["running"] == false => "Spotify is closed. Open it",
-        _ if r.patch["stuck"] == true => "Not responding. Restart Spotify",
+        _ if r.patch["stuck"] == true => "Sign in to Spotify, or restart it",
         _ => "Connecting to Spotify…",
     }
 }
@@ -680,7 +676,13 @@ impl App {
         {
             let (focus, ctx) = (focus.clone(), cc.egui_ctx.clone());
             std::thread::spawn(move || {
-                for _ in lock.incoming() { focus.store(true, Ordering::SeqCst); ctx.request_repaint(); }
+                for s in lock.incoming().flatten() {
+                    let mut b = [0u8; 1];
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    if (&s).read(&mut b).is_ok_and(|n| n == 1) && b == CLOSE_PLEASE { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                    else { focus.store(true, Ordering::SeqCst); }
+                    ctx.request_repaint();
+                }
             });
         }
         Self {
@@ -688,7 +690,7 @@ impl App {
             search: String::new(), searched: String::new(), search_edit_at: None, results: Default::default(),
             searching: Default::default(), settings_open: false, focus, toast, vol_drag: None,
             vol_hold: None, seek_hold: None, vol_sent: None, search_seq: Default::default(), save_failed: Default::default(),
-            seek_drag: None, last_vol: 50.0, confirm_delete: false, title_styled: false,
+            seek_drag: None, last_vol: 50.0, confirm_delete: false, confirm_uninstall: false, title_styled: false,
             renaming: false, rename_started: false, tour: None, fake_run: false, tour_hover: None, tour_click: None, tour_scroll: None,
         }
     }
@@ -779,6 +781,7 @@ impl App {
         let mut new_loop = false;
         let mut open_settings = false;
         let mut restart_spotify = false;
+        let mut get_access = false;
         let compact = rect.width() < 140.0;
         ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 10.0))), |ui| {
             // header
@@ -860,16 +863,17 @@ impl App {
                 Rect::from_center_size(pos2(foot.right() - 22.0, foot.center().y), vec2(32.0, 32.0))
             } else {
                 ui.painter().circle_filled(pos2(foot.left() + 14.0, foot.center().y), 4.0, dot);
-                let installed = !matches!(r.patch["status"].as_str(), Some("no_spotify" | "store_app"));
-                let closed = r.patch["running"] == false;
-                let restart = r.engine_ok && !r.connected && self.cfg.settings.spotify_bridge && (!installed || closed || r.patch["restart_needed"] == true || r.patch["stuck"] == true);
+                let installed = !matches!(r.patch["status"].as_str(), Some("no_spotify" | "unsupported"));
+                let no_access = r.patch["no_access"] == true;
+                let closed = r.patch["running"] == false && !no_access;
+                let restart = r.engine_ok && !r.connected && self.cfg.settings.spotify_bridge && (!installed || no_access || closed || r.patch["restart_needed"] == true || r.patch["stuck"] == true);
                 let lr = text(ui.painter(), pos2(foot.left() + 26.0, foot.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.5), if restart { Color32::WHITE } else { MUTED }, foot.width() - 70.0);
                 if restart {
                     let resp = ui.interact(lr.expand(4.0), egui::Id::unique("restart_spotify"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(if !installed { "Opens the download page. Spotify Loops connects by itself once it's installed." } else if closed { "Open Spotify" } else { "Restart Spotify now to connect (your music stops for a few seconds)" });
+                        .on_hover_text(if !installed { "Opens the download page. Spotify Loops connects by itself once it's installed." } else if no_access { NO_ACCESS_HELP } else if closed { "Open Spotify" } else { "Restart Spotify now to connect (your music stops for a few seconds)" });
                     if resp.hovered() { ui.painter().hline(lr.x_range(), lr.bottom() + 1.0, Stroke::new(1.0, Color32::WHITE)); }
-                    if resp.clicked() { if !installed { let _ = std::process::Command::new("explorer").arg("https://www.spotify.com/download/windows/").spawn(); } else if closed { open_spotify(); } else { restart_spotify = true; } }
+                    if resp.clicked() { if !installed { open_path(SPOTIFY_DOWNLOAD); } else if no_access { get_access = true; } else if closed { open_spotify(); } else { restart_spotify = true; } }
                 }
                 Rect::from_center_size(pos2(foot.right() - 18.0, foot.center().y), vec2(32.0, 32.0))
             };
@@ -877,6 +881,7 @@ impl App {
         });
         if new_loop { self.new_loop(); }
         if open_settings { self.settings_open = true; }
+        if get_access { self.post("/patch", json!({ "action": "access" })); }
         if restart_spotify { self.post("/patch", json!({ "action": "apply" })); }
     }
 
@@ -1220,7 +1225,7 @@ impl App {
                 });
                 ui.add_space(10.0);
                 egui::Frame::new().inner_margin(Margin::symmetric(28, 0)).show(ui, |ui| {
-                    ui.label(RichText::new("Spotify opens in the background if it's closed. Spotify Loops starts with Windows, so schedules still work after a restart. Your PC has to be on and awake at that time; it won't fall asleep while a loop runs.").color(FAINT).size(12.0));
+                    ui.label(RichText::new(format!("Spotify opens by itself if it's closed, and schedules still work after a restart. Your {COMPUTER} has to be on and awake at that time; it won't fall asleep while a loop runs.")).color(FAINT).size(12.0));
                 });
                 ui.add_space(32.0);
             });
@@ -1548,6 +1553,7 @@ impl App {
         let acc = accent(&self.cfg);
         let mut close = false;
         let mut quit = false;
+        let mut uninstall = false;
         let resp = egui::Modal::new(egui::Id::unique("settings")).frame(Self::dialog_frame()).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.horizontal(|ui| {
@@ -1557,7 +1563,7 @@ impl App {
             ui.add_space(8.0);
             let s = &mut self.cfg.settings;
             setting_row(ui, "Open with Spotify", "Show this window when Spotify starts", true, |ui| { toggle(ui, &mut s.open_with_spotify, acc); });
-            setting_row(ui, "Start with Windows", "Keeps schedules working after a restart", false, |ui| { toggle(ui, &mut s.start_with_windows, acc); });
+            setting_row(ui, AUTOSTART_LABEL, "Keeps schedules working after a restart", false, |ui| { toggle(ui, &mut s.start_with_windows, acc); });
             setting_row(ui, "Accent color", "", false, |ui| {
                 ui.scope(|ui| {
                     ui.spacing_mut().interact_size = vec2(22.0, 22.0);
@@ -1589,21 +1595,40 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"), "  ·  Free and open source")).color(MUTED).size(12.5));
                 if ui.link(RichText::new("See the code and help").size(12.5)).on_hover_text("Opens github.com/ohhamzaa/spotify-loops").clicked() {
-                    let _ = std::process::Command::new("explorer").arg("https://github.com/ohhamzaa/spotify-loops").spawn();
+                    open_path("https://github.com/ohhamzaa/spotify-loops");
                 }
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if chip(ui, None, "Open saved loops folder", white_a(20), Color32::WHITE, 32.0).clicked() { let _ = std::process::Command::new("explorer").arg(data_dir()).spawn(); }
+                if chip(ui, None, "Open saved loops folder", white_a(20), Color32::WHITE, 32.0).clicked() { open_path(data_dir()); }
                 if chip(ui, None, "Quit completely", white_a(10), DANGER, 32.0)
                     .on_hover_text("Closing the window keeps loops and schedules going. This stops everything until you open the app again.").clicked() { quit = true; }
+                if chip(ui, None, "Uninstall", white_a(10), MUTED, 32.0).clicked() { uninstall = true; }
             });
         });
         if close || resp.should_close() { self.settings_open = false; }
+        if uninstall { self.confirm_uninstall = true; self.settings_open = false; }
         if quit {
             let _ = api("/quit", Some(&json!({})));
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn uninstall_modal(&mut self, ctx: &egui::Context) {
+        let (mut close, mut go) = (false, false);
+        let resp = egui::Modal::new(egui::Id::unique("uninstall")).frame(Self::dialog_frame()).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("Uninstall Spotify Loops?").font(bold(20.0)).color(Color32::WHITE));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Spotify goes back to normal (it restarts if it's open). Your saved loops are kept in case you reinstall.").color(MUTED));
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if chip(ui, None, "Uninstall", DANGER, BLACK, 36.0).clicked() { go = true; }
+                if chip(ui, None, "Cancel", Color32::TRANSPARENT, Color32::WHITE, 36.0).clicked() { close = true; }
+            });
+        });
+        if go { spawn_self(&["--uninstall", "--yes"]); }
+        if go || close || resp.should_close() { self.confirm_uninstall = false; }
     }
 
     fn delete_modal(&mut self, ctx: &egui::Context) {
@@ -1651,7 +1676,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
-        if !self.title_styled { self.title_styled = style_title_bar(); }
+        if !self.title_styled { self.title_styled = style_title_bar(TITLE); }
         if self.focus.swap(false, Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1692,6 +1717,7 @@ impl eframe::App for App {
 
         if self.settings_open { self.settings_modal(ctx, &r); }
         if self.confirm_delete { self.delete_modal(ctx); }
+        if self.confirm_uninstall { self.uninstall_modal(ctx); }
 
         // toast (fades in/out)
         let toast = self.toast.lock().unwrap().clone();

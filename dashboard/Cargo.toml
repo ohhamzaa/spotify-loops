@@ -1,11 +1,11 @@
 [package]
 name = "spotify-loops"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [dependencies]
-# glow (OpenGL) renderer instead of wgpu: far less RAM. No accesskit / wayland / x11.
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+# glow (OpenGL) renderer instead of wgpu: far less RAM. No accesskit.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 # Only what album art needs: fetch over http + decode jpeg/png. No svg engine.
 egui_extras = { version = "0.38.1", default-features = false, features = ["http", "image"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
@@ -15,9 +15,17 @@ tiny_http = "0.12.0"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 unicode-bidi = "0.3"
 ureq = { version = "3.6.0", default-features = false }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] } # unpack Spotify's UI bundle (xpui.spa)
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56.0"
-zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] } # unpack Spotify's UI bundle (xpui.spa)
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["x11", "wayland"] }
 
 [profile.release]
 opt-level = 3

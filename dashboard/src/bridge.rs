@@ -107,8 +107,10 @@ impl Bridge {
     /// Wait until the extension connects (launching Spotify if it isn't running).
     pub fn wait_connected(&self, secs: u64, cancel: impl Fn() -> bool) -> bool {
         if self.connected() { return true; }
-        if !crate::util::spotify_running() { crate::util::launch_spotify(); }
-        for _ in 0..secs * 10 {
+        let mut launched = false;
+        for i in 0..secs * 10 {
+            // Checked more than once: right after closing, Spotify can still look like it's running.
+            if !launched && i % 10 == 0 && !crate::util::spotify_running() { crate::util::launch_spotify(); launched = true; }
             std::thread::sleep(Duration::from_millis(100));
             if self.connected() { return true; }
             if cancel() { return false; }
