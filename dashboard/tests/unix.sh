@@ -27,7 +27,7 @@ wait_for '"status":"ok"' 30
 grep -q spotify-loops.js "$apps/xpui/index.html"
 
 echo "== loops"
-if [ $name = Spotify ]; then open -a Spotify; else "${apps%/Apps}/spotify" >/dev/null 2>&1 & fi
+if [ $name = Spotify ]; then open -a "${apps%/Contents*}"; else "${apps%/Apps}/spotify" >/dev/null 2>&1 & fi
 python3 "$here/e2e.py" --fake
 
 echo "== screens"
